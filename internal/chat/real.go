@@ -315,6 +315,14 @@ func (s *Service) runReal(ctx context.Context, conversationID, roundID, text str
 		// 以前这里只取第一个、其余静默丢掉，模型却以为它们都执行了。
 		// 每个调用各自校验、执行、记步、回传结果；某一个失败只跳过它自己，
 		// 不影响同批其他调用。
+		// 消息组装（issue #10）：模型实际只返回了一条含多个 tool_calls
+		// 的 assistant 消息，所以循环里只执行、记步、记结果，不追加消息；
+		// 整批跑完再一次性追加一条 assistant（伴随文本只写一次，
+		// ToolCalls 是本批全部调用）+ N 条 tool（各带自己的 ToolCallID）。
+		// 以前每个调用各追加一对 assistant+tool，伴随文本重复 N 份、
+		// 多耗 Token，也不忠实反映原始批次。
+		batchCalls := make([]model.ChatToolCall, 0, len(st.ToolCalls))
+		batchResults := make([]model.ChatMessage, 0, len(st.ToolCalls))
 		for _, tc := range st.ToolCalls {
 			// 模型漏填 namespace 时，用上文解析到的 namespace 补齐；
 			// 补不齐时不猜，让工具校验报错，模型下一轮会主动问用户。
@@ -341,10 +349,9 @@ func (s *Service) runReal(ctx context.Context, conversationID, roundID, text str
 				s.recordTool(ctx, conversationID, roundID, rec, agent.ToolOutput{Summary: rec.Summary})
 				// 工具失败回传给模型：下一轮它能看到失败原因，
 				// 换个工具重试，而不是原地重复调同一个。
-				msgs = append(msgs,
-					model.ChatMessage{Role: "assistant", Content: st.Content, ToolCalls: []model.ChatToolCall{{ID: tc.ID, Name: tc.Name, Arguments: mustJSON(tc.Args)}}},
-					model.ChatMessage{Role: "tool", Content: "工具执行失败：" + err.Error(), ToolCallID: tc.ID},
-				)
+				// 失败也要回传与 tool_call_id 对应的错误结果，不能跳过不回传。
+				batchCalls = append(batchCalls, model.ChatToolCall{ID: tc.ID, Name: tc.Name, Arguments: mustJSON(tc.Args)})
+				batchResults = append(batchResults, model.ChatMessage{Role: "tool", Content: "工具执行失败：" + err.Error(), ToolCallID: tc.ID})
 				continue
 			}
 			rec.Summary = out.Summary
@@ -385,11 +392,12 @@ func (s *Service) runReal(ctx context.Context, conversationID, roundID, text str
 				structured["runbooks"] = out.Data
 			}
 			s.recordTool(ctx, conversationID, roundID, rec, out)
-			msgs = append(msgs,
-				model.ChatMessage{Role: "assistant", Content: st.Content, ToolCalls: []model.ChatToolCall{{ID: tc.ID, Name: tc.Name, Arguments: mustJSON(tc.Args)}}},
-				model.ChatMessage{Role: "tool", Content: out.Summary + "\n" + mustJSON(out.Data), ToolCallID: tc.ID},
-			)
+			batchCalls = append(batchCalls, model.ChatToolCall{ID: tc.ID, Name: tc.Name, Arguments: mustJSON(tc.Args)})
+			batchResults = append(batchResults, model.ChatMessage{Role: "tool", Content: out.Summary + "\n" + mustJSON(out.Data), ToolCallID: tc.ID})
 		}
+		// 一批调用只追加一对结构：一条 assistant（全部 tool_calls）+ N 条 tool。
+		msgs = append(msgs, model.ChatMessage{Role: "assistant", Content: st.Content, ToolCalls: batchCalls})
+		msgs = append(msgs, batchResults...)
 	}
 	// 步数用完了：不直接 return error。
 	// 已经查到的工具结果（outputs 的摘要 + structured 的规范 key）
